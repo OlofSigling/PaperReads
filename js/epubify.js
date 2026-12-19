@@ -1191,8 +1191,11 @@ const Epubify = (() => {
       if (r.x0 !== undefined && (r.x1 <= box[0] + 4 || r.x0 >= box[2] - 4)) continue;
       const below = r.y0 - box[3];
       const above = box[1] - r.y1;
-      // (a figure's caption is under it, a table's over it)
-      const d = /^t/i.test(m[1]) ? (above >= -6 ? above : below >= -6 ? below + 40 : Infinity) : below >= -6 ? below : above >= -6 ? above + 40 : Infinity;
+      // (a figure's caption is under it; a table's on whichever side is
+      // nearer, over it when both are as near)
+      const d = /^t/i.test(m[1])
+        ? Math.min(above >= -6 ? above : Infinity, below >= -6 ? below + 3 : Infinity)
+        : below >= -6 ? below : above >= -6 ? above + 40 : Infinity;
       if (d < bestD) [best, bestD] = [captionKey(m), d];
     }
     return bestD < 250 ? best : null;
