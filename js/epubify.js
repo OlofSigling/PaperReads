@@ -710,10 +710,26 @@ const Epubify = (() => {
         const [c0, ctop, c1] = cap.bbox;
         const above = out.filter((r) => !r.rotate && r[3] <= ctop + 4 && ctop - r[3] < 40 && r[0] < c1 && r[2] > c0);
         // (or a frame right over the caption: a panel of text and equations, Fig 1 as a box)
-        const fr = frames.filter((f) => f[3] <= ctop + 4 && ctop - f[3] < 30 && f[0] >= c0 - 8 && f[2] <= c1 + 8 && f[2] - f[0] > (c1 - c0) * 0.4 && !(f[2] - f[0] > W * 0.97 && f[3] - f[1] > H * 0.97));
+        // (within the caption's width, or centred over a short caption)
+        const centredOver = (f) => Math.abs((f[0] + f[2]) / 2 - (c0 + c1) / 2) < Math.max(20, (f[2] - f[0]) * 0.15) && f[0] <= c0 + 8 && f[2] >= c1 - 8;
+        const fr = frames.filter((f) => f[3] <= ctop + 4 && ctop - f[3] < 30 && ((f[0] >= c0 - 8 && f[2] <= c1 + 8 && f[2] - f[0] > (c1 - c0) * 0.4) || centredOver(f)) && !(f[2] - f[0] > W * 0.97 && f[3] - f[1] > H * 0.97));
         const frameOnly = !above.length && fr.length;
         if (!above.length && !fr.length) continue;
-        if (frameOnly) above.push(Object.assign([...fr.sort((a, b) => (b[2] - b[0]) * (b[3] - b[1]) - (a[2] - a[0]) * (a[3] - a[1]))[0]], { vector: true }));
+        if (frameOnly) {
+          const first = [...fr.sort((a, b) => (b[2] - b[0]) * (b[3] - b[1]) - (a[2] - a[0]) * (a[3] - a[1]))[0]];
+          above.push(Object.assign(first, { vector: true }));
+          // (a flow diagram: boxes stacked one over another, joined by arrows)
+          if (centredOver(first)) {
+            let topY = first[1];
+            for (const f of [...frames].sort((a, b) => b[3] - a[3])) {
+              if (above.includes(f) || f[3] > topY + 2 || topY - f[3] > 45) continue;
+              const ov = Math.min(f[2], first[2]) - Math.max(f[0], first[0]);
+              if (ov < Math.min(f[2] - f[0], first[2] - first[0]) * 0.5) continue;
+              above.push(Object.assign([...f], { vector: true }));
+              topY = f[1];
+            }
+          }
+        }
         const rTop = Math.min(...above.map((r) => r[1]));
         // (up to the last line of running text above the drawings, across the caption's width)
         const prose = flatZ.filter((l) => l !== cap && proseLine(l) && l.bbox[3] <= rTop + 2 && l.bbox[0] < c1 && l.bbox[2] > c0 && !above.some((r) => l.bbox[1] >= r[1] && l.bbox[3] <= r[3]));
@@ -866,10 +882,21 @@ const Epubify = (() => {
       // the table's: the rule over the references under the article's last columns)
       // (a column of it: many lines of words, few figures, starting at one edge, narrower than the table)
       const wordy = (l, r) => text(l).split(/\s+/).length >= 6 && (text(l).match(/\d/g) || []).length < text(l).length * 0.1 && l.bbox[2] - l.bbox[0] < (r[2] - r[0]) * 0.6;
+      // (lines one after another at that edge, as a paragraph runs: a table's
+      // first cells with their wrapped titles between them are no column)
       const column = (ls) => {
         const at = new Counter();
         ls.forEach((l) => at.add(Math.round(l.bbox[0] / 3)));
-        return ls.length && at.get(at.mostCommon()) >= 6;
+        if (!ls.length || at.get(at.mostCommon()) < 6) return false;
+        const edge = at.mostCommon();
+        const own = ls.filter((l) => Math.round(l.bbox[0] / 3) === edge).sort((a, c) => a.bbox[1] - c.bbox[1]);
+        let run = 1;
+        let best = 1;
+        for (let i = 1; i < own.length; i++) {
+          run = own[i].bbox[1] - own[i - 1].bbox[1] < own[i].spans[0].size * 1.8 ? run + 1 : 1;
+          best = Math.max(best, run);
+        }
+        return best >= 6;
       };
       let bottom = top;
       for (const r of same) {
@@ -892,6 +919,30 @@ const Epubify = (() => {
       for (const l of flat) {
         const cy = (l.bbox[1] + l.bbox[3]) / 2;
         if (cy > box[1] && cy < box[3] && l.bbox[0] < box[2] && l.bbox[2] > box[0]) box.splice(0, 4, Math.min(box[0], l.bbox[0]), box[1], Math.max(box[2], l.bbox[2]), box[3]);
+      }
+      // a table with no rule under it, run on to the next page: its rows go
+      // on below the last rule, in its type and starting at its columns
+      {
+        const inBox = flat.filter((l) => (l.bbox[1] + l.bbox[3]) / 2 > box[1] && (l.bbox[1] + l.bbox[3]) / 2 < box[3] && l.bbox[0] < box[2] && l.bbox[2] > box[0]);
+        const cols = [...new Set(inBox.map((l) => Math.round(l.bbox[0])))];
+        const sizes = inBox.map((l) => l.spans[0].size).sort((a, c) => a - c);
+        const cellSize = sizes[sizes.length >> 1];
+        const atCol = (l) => cols.some((x) => Math.abs(x - l.bbox[0]) < 3);
+        const inner = (l) => l.bbox[0] > box[0] + 30;
+        if (inBox.length >= 4) {
+          const below = flat.filter((l) => l.bbox[1] >= box[3] - 2 && l.bbox[0] < box[2] && l.bbox[2] > box[0]).sort((a, c) => a.bbox[1] - c.bbox[1]);
+          let end = box[3];
+          let innerSeen = 0;
+          const took = [];
+          for (const l of below) {
+            if (l.bbox[1] - end > cellSize * 2.2 || CAPTION.test(text(l)) || Math.abs(l.spans[0].size - cellSize) > 0.4 || !atCol(l) || l.bbox[1] > H * 0.93) break;
+            took.push(l);
+            if (inner(l)) innerSeen++;
+            end = Math.max(end, l.bbox[3]);
+          }
+          // (rows, not a paragraph: lines start at the inner columns too)
+          if (took.length >= 3 && innerSeen >= took.length * 0.3) box[3] = end + 2;
+        }
       }
       if (box[3] - box[1] < 20) continue;
       const r = [Math.max(0, box[0] - 3), Math.max(0, box[1] - 1, cy1 + 1.5), Math.min(W, box[2] + 3), Math.min(H, box[3] + 1)];
@@ -1124,7 +1175,7 @@ const Epubify = (() => {
   // (case-insensitive: small-caps captions extract as "fig 1 |", "table 2 |")
   // "Figure 2." / "fig 1 |" / "Figure 2 (A) …" / "Figure 4 Estimated …", but not "Figure 2 shows" or "Figure 2A shows"
   // ("Table 3—Hospital Outcome…": a dash after the number; a scan can read the 1 of "Table 1—" as "!", "l" or "I")
-  const CAPTION = /^\s*([Ff][Ii][Gg](?:[Uu][Rr][Ee])?\.?|[Tt][Aa][Bb][Ll][Ee])\s*([A-Z]?\d+|[!lI](?=\s?[—–-]\s?\p{Lu}))\s*(?:[.:|]|[—–-](?=\s?\p{Lu})|$|(?<=\s)(?=\(|\p{Lu}\p{Ll}|\p{Lu}{3,}\s))/u;
+  const CAPTION = /^\s*([Ff][Ii][Gg](?:[Uu][Rr][Ee])?[Ss]?\.?|[Tt][Aa][Bb][Ll][Ee][Ss]?)\s*([A-Z]?\d+|[!lI](?=\s?[—–-]\s?\p{Lu}))(?:\s*(?:and|&|,)\s*\d+)*\s*(?:[.:|]|[—–-](?=\s?\p{Lu})|$|(?<=\s)(?=\(|\p{Lu}\p{Ll}|\p{Lu}{3,}\s))/u;
   const captionKey = (m) => `${/^t/i.test(m[1]) ? 'table' : 'figure'}-${m[2]}`;
   function captionNumber(box, rows) {
     if (box.caption) {
@@ -1136,9 +1187,12 @@ const Epubify = (() => {
     for (const r of rows) {
       const m = CAPTION.exec(stripMarks(r.text));
       if (!m) continue;
+      // (a caption over another column's picture isn't this one's: three tables on a page)
+      if (r.x0 !== undefined && (r.x1 <= box[0] + 4 || r.x0 >= box[2] - 4)) continue;
       const below = r.y0 - box[3];
       const above = box[1] - r.y1;
-      const d = below >= -6 ? below : above >= -6 ? above + 40 : Infinity;
+      // (a figure's caption is under it, a table's over it)
+      const d = /^t/i.test(m[1]) ? (above >= -6 ? above : below >= -6 ? below + 40 : Infinity) : below >= -6 ? below : above >= -6 ? above + 40 : Infinity;
       if (d < bestD) [best, bestD] = [captionKey(m), d];
     }
     return bestD < 250 ? best : null;
@@ -2673,6 +2727,21 @@ const Epubify = (() => {
             return pg.lines.some((l) => horizontal(l) && (l.bbox[0] >= s[2] - 2 || l.bbox[2] <= s[0] + 2) && l.bbox[1] < s[3] && l.bbox[3] > s[1] && text(l).split(/\s+/).length >= 5);
           })
         : [];
+      // A list of keywords set beside the abstract ("KEYWORDS / GCS; / Glasgow
+      // Coma Scale; / …"): a note of its own, not words run into the abstract's lines
+      const kwLines = new Set();
+      for (const head of pg.lines.filter((l) => horizontal(l) && /^\s*key\s*-?\s*words?\s*:?\s*$/i.test(l.spans.map((x) => x.text).join('')))) {
+        const list = [head];
+        const below = pg.lines.filter((l) => horizontal(l) && l.bbox[1] > head.bbox[1] && Math.abs(l.bbox[0] - head.bbox[0]) < 4).sort((a, c) => a.bbox[1] - c.bbox[1]);
+        for (const l of below) {
+          if (l.bbox[1] - list.at(-1).bbox[3] > (l.bbox[3] - l.bbox[1]) * 1.6 || l.spans.map((x) => x.text).join('').trim().split(/\s+/).length > 5) break;
+          list.push(l);
+        }
+        // (beside running text: lines further right at the same heights)
+        const right = Math.max(...list.map((l) => l.bbox[2]));
+        const beside = list.filter((l) => pg.lines.some((o) => o !== l && o.bbox[0] > right + 10 && Math.min(o.bbox[3], l.bbox[3]) - Math.max(o.bbox[1], l.bbox[1]) > 0)).length;
+        if (list.length >= 3 && beside >= list.length * 0.6) for (const l of list) kwLines.add(l);
+      }
       const inShadeBox = new Set();
       for (const s of shadeBoxes)
         for (const l of pg.lines) {
@@ -2683,6 +2752,7 @@ const Epubify = (() => {
       const colOf = (sp) => {
         if (!twoCol) return 0;
         if (inShadeBox.has(sp.line)) return -3;
+        if (kwLines.has(sp.line)) return -2;
         const kind = lineKind.get(sp.line);
         // (only the part of the line left of the first column: a line can
         // run on to the next column's text at the same height)
@@ -2983,16 +3053,31 @@ const Epubify = (() => {
         leaves.forEach((leaf, c) => {
           if (!leaf.col) return;
           const prevCol = leaves.findLastIndex((f, j) => j < c && f.col);
-          const before = prevCol >= 0 && ordered.filter((t) => t[0] === prevCol).at(-1);
+          // (the column before may be the last one of the page before, its paragraph still open)
+          const carried = prevCol < 0 && paraBuf.length && carryLine && [null, carryLine.y, carryLine.txt, carryLine.sz, carryLine.x0, false, carryLine.x1];
+          const before = carried || (prevCol >= 0 && ordered.filter((t) => t[0] === prevCol).at(-1));
           if (!before || before[5] || before[2].length < 20 || endsWithAny(before[2].trimEnd(), TERMINAL)) return;
           const own = ordered.filter((t) => t[0] === c);
-          const j = own.findIndex((t) => Math.abs(t[3] - before[3]) < 0.6 && !t[5]);
+          // A key-points box ("What is known?") is set in the text's size, under
+          // titles larger than it, as bullet points: it ends at the first line in
+          // lower case at the column's left edge after a gap.
+          const keyPoints = own.length > 3 && own[0][3] > before[3] + 1.5 && !own[0][2].startsWith('\uE000');
+          const j = keyPoints
+            ? own.findIndex((t, i) => i >= 2 && t[1] - own[i - 1][1] >= before[3] * 1.6 && /^\p{Ll}/u.test(t[2].trimStart()))
+            : own.findIndex((t) => Math.abs(t[3] - before[3]) < 0.6 && !t[5]);
           if (j < 2 || !/^\p{Ll}/u.test(own[j][2].trimStart())) return;
           const box = own.slice(0, j);
-          // (a box has a title, in bold: not a caption's last lines or a table's notes)
-          if (!box[0][5]) return;
-          // (all of it smaller than the text, or bold headings; set off from the text under it)
-          if (box.some((t) => (!t[5] && t[3] > before[3] - 0.8) || t[2].startsWith('\uE000') || CAPTION.test(t[2]))) return;
+          if (keyPoints) {
+            // (only titles and bullet points with their turned-over lines, indented past the column's edge)
+            const edge = own[j][4];
+            const ok = box.every((t) => !CAPTION.test(t[2]) && (t[3] > before[3] + 1.5 || (t[4] > edge + 4 && (/^[•◦▪■●‣]/.test(t[2].trimStart()) || t[4] > box.find((b) => /^[•◦▪■●‣]/.test(b[2].trimStart()))?.[4] + 4))));
+            if (!ok || !box.some((t) => /^[•◦▪■●‣]/.test(t[2].trimStart()))) return;
+          } else {
+            // (a box has a title, in bold: not a caption's last lines or a table's notes)
+            if (!box[0][5]) return;
+            // (all of it smaller than the text, or bold headings; set off from the text under it)
+            if (box.some((t) => (!t[5] && t[3] > before[3] - 0.8) || t[2].startsWith('\uE000') || CAPTION.test(t[2]))) return;
+          }
           if (own[j][1] - box.at(-1)[1] < before[3] * 1.6 || box.map((t) => t[2]).join(' ').split(/\s+/).length < 8) return;
           for (const t of box) {
             ordered.splice(ordered.indexOf(t), 1);
@@ -3205,7 +3290,7 @@ const Epubify = (() => {
         // (prose only: indented table rows stay one per line)
         const prose = (txt.match(/\p{L}{2,}/gu) || []).length >= 4 && (txt.match(/\d/g) || []).length < txt.length * 0.15;
         // (but a bulleted item ends at a finished sentence followed by extra space)
-        const itemEnds = paraBuf.length && /^\s*•/.test(paraBuf[0]) && prev && endsWithAny(prev.txt.trimEnd(), TERMINAL) && y - prev.y > (lineGap.get(c) || sz * 1.4) * 1.15;
+        const itemEnds = paraBuf.length && /^\s*[•◦▪■●‣]/.test(paraBuf[0]) && prev && endsWithAny(prev.txt.trimEnd(), TERMINAL) && y - prev.y > (lineGap.get(c) || sz * 1.4) * 1.15;
         if (indented && sameIndent && prose && !itemEnds) startsPara = false;
         // the short last line of an indented paragraph ("like him.") continues
         // the line above when that one didn't end a sentence
@@ -3213,12 +3298,12 @@ const Epubify = (() => {
         if (tail) startsPara = false;
         // a numbered or bulleted item's lines hang under its text, further in
         // than the number: "1. We present all … / could be recorded in …"
-        const hangs = prev && prev.c === c && paraBuf.length === 1 && /^\s*(\d{1,2}[.)]|\(?[a-z][.)]|[•\u2013-])\s/.test(paraBuf[0]) && x0 > prev.x0 + 3 && x0 - prev.x0 < sz * 3 && y > prev.y && y - prev.y < (lineGap.get(c) || sz * 1.4) * 1.6 && Math.abs(sz - prev.sz) < 1.5 &&
+        const hangs = prev && prev.c === c && paraBuf.length === 1 && /^\s*(\d{1,2}[.)]|\(?[a-z][.)]|[•◦▪■●‣\u2013-])\s/.test(paraBuf[0]) && x0 > prev.x0 + 3 && x0 - prev.x0 < sz * 3 && y > prev.y && y - prev.y < (lineGap.get(c) || sz * 1.4) * 1.6 && Math.abs(sz - prev.sz) < 1.5 &&
           // (not a sub-item: its own marker, "B Group 1 …" with a symbol font's bullet, or under an item ending in a colon)
-          !/^\s*([•\u2013-]|\d{1,2}[.)]|\(?[a-z][.)]|\p{Lu}\s+\p{Lu})/u.test(txt) && !endsWithAny(prev.txt.trimEnd(), ':');
+          !/^\s*([•◦▪■●‣\u2013-]|\d{1,2}[.)]|\(?[a-z][.)]|\p{Lu}\s+\p{Lu})/u.test(txt) && !endsWithAny(prev.txt.trimEnd(), ':');
         if (hangs) startsPara = false;
-        if (startsWithAny(txt.trimStart(), ['•', '–', '- ', '* '])) startsPara = true;
-        else if (startsPara && paraBuf.length && /^\s*•/.test(paraBuf[0]) && prev && prev.c === c && y > prev.y && y - prev.y < (lineGap.get(c) || sz * 1.4) * 1.6 && Math.abs(sz - prev.sz) < 0.5 && x !== undefined && x0 > x + 3 && !(endsWithAny(prev.txt.trimEnd(), TERMINAL) && y - prev.y > (lineGap.get(c) || sz * 1.4) * 1.15)) startsPara = false;
+        if (startsWithAny(txt.trimStart(), ['•', '◦', '▪', '■', '●', '‣', '–', '- ', '* '])) startsPara = true;
+        else if (startsPara && paraBuf.length && /^\s*[•◦▪■●‣]/.test(paraBuf[0]) && prev && prev.c === c && y > prev.y && y - prev.y < (lineGap.get(c) || sz * 1.4) * 1.6 && Math.abs(sz - prev.sz) < 0.5 && x !== undefined && x0 > x + 3 && !(endsWithAny(prev.txt.trimEnd(), TERMINAL) && y - prev.y > (lineGap.get(c) || sz * 1.4) * 1.15)) startsPara = false;
         // (a word broken at the end of the line above goes on here, whatever
         // the indent: the lines beside a big first letter)
         if (startsPara && prev && prev.c === c && y > prev.y && y - prev.y < (lineGap.get(c) || sz * 1.4) * 1.6 && Math.abs(sz - prev.sz) < 0.5 && /\p{Ll}-$/u.test(prev.txt.trimEnd()) && /^\p{Ll}/u.test(txt)) startsPara = false;
@@ -3360,7 +3445,7 @@ const Epubify = (() => {
       const keep = pg.images.filter(([x0, y0, x1, y1]) => x1 - x0 >= 24 && y1 - y0 >= 24 && !(y1 < ph * 0.1 || y0 > ph * 0.92));
       if (keep.length) {
         const blobs = await cropImages(pg, keep).catch(() => []);
-        const capRows = rows.map((r) => ({ text: joinSpans([...r].sort((a, b) => a.x0 - b.x0)), y0: Math.min(...r.map((z) => z.y - z.size / 2)), y1: Math.max(...r.map((z) => z.y + z.size / 2)) }));
+        const capRows = rows.map((r) => ({ text: joinSpans([...r].sort((a, b) => a.x0 - b.x0)), y0: Math.min(...r.map((z) => z.y - z.size / 2)), y1: Math.max(...r.map((z) => z.y + z.size / 2)), x0: Math.min(...r.map((z) => z.x0)), x1: Math.max(...r.map((z) => z.x1)) }));
         blobs.forEach((blob, k) => {
           if (!blob) return;
           images.push(blob);
@@ -3724,6 +3809,14 @@ const Epubify = (() => {
       if (t0 && t0.nodeType === 3) t0.data = t0.data.replace(/^(\s*)(fig|table)\b/, (_, sp, w) => sp + w[0].toUpperCase() + w.slice(1));
       fig.append(cap);
       p.replaceWith(fig);
+    }
+    // "Table 1 (Continued)" over a table's next page: that page's picture
+    // has joined the table, its heading has nothing left to say
+    for (const p of [...root.querySelectorAll('p')]) {
+      if (p.querySelector('img') || !/^\s*(?:fig(?:ure)?\.?|table)\s*[A-Z]?\d+\s*\(\s*cont(?:inued|'?d)?\.?\s*\)\s*$/i.test(p.textContent)) continue;
+      const m = CAPTION.exec(p.textContent);
+      const fig = m && [...root.querySelectorAll('figure')].find((f) => f.querySelector(`img[data-fig="${captionKey(m)}"]`));
+      if (fig) p.remove();
     }
     // Images whose caption got merged into running text still know their
     // number: wrap them as "Figure N" so they can be placed all the same.
